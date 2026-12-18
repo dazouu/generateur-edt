@@ -43,6 +43,7 @@ def main(fd, fe, avec=()):
     print("Créneaux où il manque des salles d'un type :", sum(1 for (t, c), v in use.items() if v > salles[t]))
     att = 0
     exc = [(set(str(G[x["groupe"]]["elements"]).split(";")), str(x["filtre"])) for x in (feuille(D, "Exclusions") if "Exclusions" in D.sheetnames else []) if x["groupe"] in G]
+    sans_cm = {x["groupe"] for x in (feuille(D, "Classes_dediees") if "Classes_dediees" in D.sheetnames else []) if str(x.get("cm_facultatifs") or "").upper() == "AUCUN"}
     ded = [x["groupe"] for x in (feuille(D, "Classes_dediees") if "Classes_dediees" in D.sheetnames else []) if x["groupe"] in G]
     for s in S.values():
         for els, f in exc:
@@ -50,11 +51,12 @@ def main(fd, fe, avec=()):
                 att -= len([g for g in G.values() if g["classe"] == s["classe"] and g["type"] == s["public"] and set(str(g["elements"]).split(";")) <= els])
         p = s["public"]
         if p == "PROMO":
-            att += 1 + sum(1 for x in ded if G[x]["classe"] == s["classe"]
+            att += 1 + sum(1 for x in ded if G[x]["classe"] == s["classe"] and not (s["type"] == "CM" and x in sans_cm)
                            and not any(set(str(G[x]["elements"]).split(";")) <= els and (s["ue"] == f or str(s["module"]).startswith(f)) for els, f in exc))
         elif p in ("ED", "TP12", "TP8"): att += len([g for g in G.values() if g["classe"] == s["classe"] and g["type"] == p])
         elif p in G: att += 1
-    print("Séances placées :", len(L), "/ attendues :", att)
+    nr = len(feuille(E, "CM_non_suivis")) if "CM_non_suivis" in E.sheetnames else 0
+    print("Séances placées :", len(L), "/ attendues :", att - nr, f"({nr} CM non suivis par les alternants)" if nr else "")
     print("Conflits élèves :", sum(1 for v in occ.values() if v > 1))
     print("Conflits enseignants (mode TOUS) :", sum(1 for v in pe.values() if v > 1))
     print("Cours le jeudi après-midi :", sum(1 for l in L if l["jour"] == "JEU" and l["creneaux"][0] == "A"))

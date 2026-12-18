@@ -28,7 +28,7 @@ COLONNES = {
     "Remises_a_niveau": ["filiere_admission", "module", "seances_ajoutees", "duree_totale_min", "periode", "remarque"],
     "Periodes_alternants": ["groupe", "date_debut", "date_fin", "lieu"],
     "Exclusions": ["groupe", "filtre", "motif"],
-    "Classes_dediees": ["groupe", "motif"],
+    "Classes_dediees": ["groupe", "cm_facultatifs", "motif"],
     "Regles_souples": ["regle", "valeur", "poids", "description"],
     "Seances_figees": ["seance", "groupe", "date", "creneau", "salle"],
 }
@@ -56,7 +56,7 @@ LISEZMOI = [
     ("Seances", "Une séance pédagogique. public = PROMO, ED, TP12, TP8 ou un id de groupe : le logiciel la duplique pour chaque groupe de ce niveau. mode_enseignants : TOUS (tous présents) ou UN_PARMI (un seul par occurrence). renforts : présents mais non bloquants. creneaux_autorises : ex. MAR_A1;MAR_A2 (obligatoire) ou PREF:MAR_A2 (préféré). fenetre_semaines : ex. 1-2 = semaines 1 à 2 du semestre."),
     ("Anteriorites", "Une relation entre deux séances, appliquée entre leurs occurrences qui partagent des élèves. AVANT : la 2e commence après la fin de la 1re. NON_CONSECUTIF, PAS_MEME_JOUR, PROCHE (écart max en jours). nature DURE ou SOUPLE."),
     ("Exclusions", "Un groupe qui ne suit pas certains enseignements. filtre = code d'UE (ex. RESA) ou début du nom de module (ex. LV2). Le groupe est retiré de ces séances."),
-    ("Classes_dediees", "Un groupe ED qui a ses propres CM et examens (ex. alternants) : chaque séance de promo est dédoublée, une pour ce groupe, une pour le reste."),
+    ("Classes_dediees", "Un groupe ED qui a ses propres CM et examens (ex. alternants) : chaque séance de promo est dédoublée, une pour ce groupe, une pour le reste. cm_facultatifs = AUCUN : ce groupe ne suit aucun CM ; OUI : le moteur peut retirer certains CM à ce groupe si son temps à l'école ne suffit pas (liste dans l'onglet CM_non_suivis du résultat)."),
     ("Blocages", "Créneaux interdits à un groupe (ex. LV2 du mardi pour la 1A)."),
     ("Periodes_alternants", "Périodes où un groupe est en ENTREPRISE : le moteur n'y place aucun cours qui le concerne. À saisir pour chaque année."),
     ("Onglets suivants", "Etudiants_entrants, Remises_a_niveau : utilisés aux étapes suivantes. Regles_souples : réglages et poids. Seances_figees : séances placées à la main que le calcul ne bouge pas."),
@@ -194,6 +194,36 @@ def groupes(sem, eleves):
                             elements="", remarque=f"LV2 {nom}"))
     return out
 
+def regle_evaluations(seances, ants):
+    """Une évaluation finale de module a lieu après TOUS les enseignements de ce module
+    (sauf ceux qui, d'après les données, doivent venir après elle). Les relations ajoutées sont marquées."""
+    succ = defaultdict(set)
+    for a in ants:
+        if a["relation"] == "AVANT": succ[a["seance_avant"]].add(a["seance_apres"])
+    def descendants(x):
+        vu, pile = set(), [x]
+        while pile:
+            for y in succ[pile.pop()]:
+                if y not in vu: vu.add(y); pile.append(y)
+        return vu
+    par_mod = defaultdict(list)
+    for s_ in seances: par_mod[(s_["classe"], s_["module"])].append(s_)
+    ajout = []
+    for (cl, mod), ss in par_mod.items():
+        exams = [x for x in ss if x["type"] == "EXAMEN"]
+        ids_mod = {x["id"] for x in ss}
+        # l'évaluation finale = celle qui a le plus de séances du module avant elle
+        anc = lambda e: sum(1 for x in ids_mod if e["id"] in descendants(x))
+        finals = [max(exams, key=anc)] if exams else []
+        for e in finals:
+            apres = descendants(e["id"])
+            deja = {x for x in ids_mod if e["id"] in descendants(x)}
+            for x in ss:
+                if x["id"] != e["id"] and x["type"] != "EXAMEN" and x["id"] not in apres and x["id"] not in deja:
+                    ajout.append(dict(seance_avant=x["id"], seance_apres=e["id"], relation="AVANT", ecart_min_jours="",
+                                      ecart_max_jours="", nature="DURE", source="Règle : évaluation après tous les enseignements du module"))
+    return ajout
+
 def classeur_semestre(sem, eleves):
     mods = list(CLASSES.values())
     seances = [s for m in mods for s in m.SEANCES]
@@ -206,11 +236,11 @@ def classeur_semestre(sem, eleves):
         "Calendrier": R.calendrier(), "Creneaux": R.creneaux(), "Groupes": groupes(sem, eleves),
         "Enseignants": [dict(id=e, nom=R.ENSEIGNANTS[e][0], statut=R.ENSEIGNANTS[e][1]) for e in ens],
         "Salles": [dict(id=i, types=t, capacite="", commentaire=c) for i, t, c in R.SALLES],
-        "Seances": seances, "Anteriorites": [a for m in mods for a in m.ANTERIORITES],
+        "Seances": seances, "Anteriorites": (lambda A_: A_ + regle_evaluations(seances, A_))([a for m in mods for a in m.ANTERIORITES]),
         "Blocages": [b for m in mods for b in m.BLOCAGES],
         "Etudiants_entrants": eleves,
         "Periodes_alternants": periodes(f"{classe_de(ED_ALTERNANTS_1A[0], sem)}_ED{ED_ALTERNANTS_1A[1]}", sem),
-        "Classes_dediees": [dict(groupe=f"{classe_de(ED_ALTERNANTS_1A[0], sem)}_ED{ED_ALTERNANTS_1A[1]}", motif="Alternants : CM et examens à part")],
+        "Classes_dediees": [dict(groupe=f"{classe_de(ED_ALTERNANTS_1A[0], sem)}_ED{ED_ALTERNANTS_1A[1]}", cm_facultatifs="AUCUN", motif="Alternants : examens à part, aucun CM")],
         "Regles_souples": modele["Regles_souples"],
     }, nb
 
@@ -286,7 +316,7 @@ def rythme(debut, fin, ecole=3, entreprise=3):
         out.append((d, f)); d += timedelta(weeks=ecole + entreprise)
     return out
 S1_ENTREPRISE = [(date(2027, 10, 11), date(2027, 10, 31)), (date(2027, 12, 6), date(2028, 1, 3))]  # dates de l'école décalées en 2027-2028
-S2_ENTREPRISE = rythme(date(2028, 1, 24), date(2028, 6, 4), ecole=2, entreprise=1)  # hypothèse : 2 semaines école / 1 semaine entreprise (le 3/3 ne tient pas)
+S2_ENTREPRISE = rythme(date(2028, 1, 24), date(2028, 6, 4), ecole=4, entreprise=2)  # rythme proposé par l'utilisateur : 4 semaines école / 2 semaines entreprise
 # Au S2, le rythme 3/3 laisse 9 semaines d'école : le programme complet n'y tient pas (≈ 26-29 créneaux/semaine).
 # En attendant de savoir quels cours les alternants ne suivent pas au S2, les périodes S2 ne sont pas appliquées.
 APPLIQUER_S2 = True
@@ -313,9 +343,9 @@ def classeur_2a(sem):
         "Calendrier": R.calendrier(), "Creneaux": R.creneaux(), "Groupes": groupes_2a(sem),
         "Enseignants": [dict(id=e, nom=R.ENSEIGNANTS[e][0], statut=R.ENSEIGNANTS[e][1]) for e in ens],
         "Salles": [dict(id=i, types=t, capacite="", commentaire=c) for i, t, c in R.SALLES],
-        "Seances": seances, "Anteriorites": [a for m in mods for a in m.ANTERIORITES],
+        "Seances": seances, "Anteriorites": (lambda A_: A_ + regle_evaluations(seances, A_))([a for m in mods for a in m.ANTERIORITES]),
         "Periodes_alternants": PERIODES_ALTERNANTS[sem], "Exclusions": exclusions_2a(sem),
-        "Classes_dediees": [dict(groupe=ALTERNANTS[sem], motif="Alternants : CM et examens à part")],
+        "Classes_dediees": [dict(groupe=ALTERNANTS[sem], cm_facultatifs="AUCUN", motif="Alternants : examens à part, aucun CM")],
         "Regles_souples": modele["Regles_souples"],
     }
 

@@ -70,8 +70,14 @@ def main(src, dst, tmax=120, deja=()):
                 el = el - els; retire.append(gid)
         return el, retire
     dedies = defaultdict(list)  # classe -> groupes qui ont leurs propres CM / examens
+    sans_cm = set()    # groupes dédiés qui ne suivent aucun CM (ex. alternants)
+    cm_facult = set()  # groupes dédiés pour qui les CM sont facultatifs (ex. alternants)
     for x in D.get("Classes_dediees", []):
-        if x["groupe"] in G: dedies[G[x["groupe"]]["classe"]].append(G[x["groupe"]])
+        if x["groupe"] in G:
+            dedies[G[x["groupe"]]["classe"]].append(G[x["groupe"]])
+            v_ = str(x.get("cm_facultatifs") or "").upper()
+            if v_ == "OUI": cm_facult.add(x["groupe"])
+            if v_ == "AUCUN": sans_cm.add(x["groupe"])
     for s in D["Seances"]:
         if s["classe"] not in classe: continue
         pub = s["public"]
@@ -83,9 +89,12 @@ def main(src, dst, tmax=120, deja=()):
             if pub == "PROMO":
                 for d_ in dedies[s["classe"]]:
                     eld = el & set(liste(d_["elements"]))
+                    if eld and s["type"] == "CM" and d_["id"] in sans_cm:
+                        el = el - eld; retire.append(d_["id"]); continue
                     if eld:
                         el = el - eld; retire.append(d_["id"])
-                        o = dict(seance=s["id"], groupe=d_["id"], elements=eld, n=nb_cr(s["duree_min"]), s=s)
+                        o = dict(seance=s["id"], groupe=d_["id"], elements=eld, n=nb_cr(s["duree_min"]), s=s,
+                                 opt=s["type"] == "CM" and d_["id"] in cm_facult)
                         par_seance[s["id"]].append(len(occ)); occ.append(o)
             if not el: continue
             o = dict(seance=s["id"], groupe=g["id"] + "".join(f" sans {r}" for r in retire), elements=el,
@@ -122,7 +131,12 @@ def main(src, dst, tmax=120, deja=()):
         if not dom: raise SystemExit(f"Aucun créneau possible pour {o['seance']} / {o['groupe']}")
         o["start"] = m.NewIntVarFromDomain(cp_model.Domain.FromValues(dom), "")
         o["end"] = m.NewIntVar(0, N, ""); m.Add(o["end"] == o["start"] + o["n"])
-        o["itv"] = m.NewIntervalVar(o["start"], o["n"], o["end"], "")
+        if o.get("opt"):  # CM facultatif : le solveur peut le retirer, avec une pénalité
+            o["p"] = m.NewBoolVar("")
+            o["itv"] = m.NewOptionalIntervalVar(o["start"], o["n"], o["end"], o["p"], "")
+        else:
+            o["p"] = None
+            o["itv"] = m.NewIntervalVar(o["start"], o["n"], o["end"], "")
         o["jour"] = m.NewIntVar(0, slots[-1]["jour_idx"], "")
         m.AddElement(o["start"], [sl["jour_idx"] for sl in slots], o["jour"])
     # ---------- ressources disjonctives
@@ -168,10 +182,11 @@ def main(src, dst, tmax=120, deja=()):
             for j in par_seance.get(a["seance_apres"], []):
                 oi, oj = occ[i], occ[j]
                 if not (oi["elements"] & oj["elements"]): continue
-                if a["relation"] == "AVANT": m.Add(oj["start"] >= oi["end"])
-                elif a["relation"] == "PAS_MEME_JOUR": m.Add(oi["jour"] != oj["jour"])
+                si = [p_ for p_ in (oi["p"], oj["p"]) if p_ is not None]
+                if a["relation"] == "AVANT": m.Add(oj["start"] >= oi["end"]).OnlyEnforceIf(si)
+                elif a["relation"] == "PAS_MEME_JOUR": m.Add(oi["jour"] != oj["jour"]).OnlyEnforceIf(si)
                 elif a["relation"] == "NON_CONSECUTIF":
-                    m.Add(oj["start"] != oi["end"]); m.Add(oi["start"] != oj["end"])
+                    m.Add(oj["start"] != oi["end"]).OnlyEnforceIf(si); m.Add(oi["start"] != oj["end"]).OnlyEnforceIf(si)
     # symétries : séances interchangeables d'un même module (ex. 15 séances de LV1) placées dans l'ordre de leur numéro
     lies = {(a["seance_avant"]) for a in D["Anteriorites"]} | {(a["seance_apres"]) for a in D["Anteriorites"]}
     par_mod = defaultdict(list)
@@ -180,7 +195,7 @@ def main(src, dst, tmax=120, deja=()):
             par_mod[(o["s"]["module"], o["groupe"], o["n"])].append(o)
     for v in par_mod.values():
         v.sort(key=lambda o: o["seance"])
-        for a, b in zip(v, v[1:]): m.Add(b["start"] >= a["end"])
+        for a, b in zip(v, v[1:]): m.Add(b["start"] >= a["end"]).OnlyEnforceIf([p_ for p_ in (a["p"], b["p"]) if p_ is not None])
     # LV2 : une langue garde le même créneau toute l'année
     lv = defaultdict(list)
     for o in occ:
@@ -213,6 +228,8 @@ def main(src, dst, tmax=120, deja=()):
             b = []
             for o in os_:
                 x = m.NewBoolVar(""); m.Add(o["sem"] == w).OnlyEnforceIf(x); m.Add(o["sem"] != w).OnlyEnforceIf(x.Not())
+                if o["p"] is not None:
+                    y = m.NewBoolVar(""); m.AddBoolAnd([x, o["p"]]).OnlyEnforceIf(y); m.AddBoolOr([x.Not(), o["p"].Not()]).OnlyEnforceIf(y.Not()); x = y
                 b.append(o["n"] * x)
             m.Add(sum(b) <= cap_e)  # plafond dur : charge moyenne + 3, sans dépasser MAX_CRENEAUX_SEMAINE_GROUPE
             sur = m.NewIntVar(0, 40, ""); m.Add(sur >= sum(b) - cible); pen.append(sur)
@@ -224,14 +241,18 @@ def main(src, dst, tmax=120, deja=()):
             hors = m.NewIntVar(0, 1, "")
             m.AddElement(o["start"], [0 if f'{sl["jour"]}_{sl["creneau"]}' in pref else 1 for sl in slots], hors)
             pen.append(50 * hors)
+    for o in occ:
+        if o["p"] is not None: pen.append(30 * (1 - o["p"]))
     m.Minimize(sum(pen))
     sv = cp_model.CpSolver(); sv.parameters.max_time_in_seconds = tmax; sv.parameters.num_workers = 4
     st = sv.Solve(m)
     print("Statut :", sv.StatusName(st), "| pénalité étalement :", sv.ObjectiveValue() if st in (cp_model.OPTIMAL, cp_model.FEASIBLE) else "-")
     if st not in (cp_model.OPTIMAL, cp_model.FEASIBLE): return 1
     # ---------- export
-    lignes = []
+    lignes, retires = [], []
     for o in occ:
+        if o["p"] is not None and not sv.Value(o["p"]):
+            retires.append(dict(groupe=o["groupe"], seance=o["s"]["id"], module=o["s"]["module"], libelle=o["s"]["libelle"])); continue
         i = sv.Value(o["start"]); a, b = slots[i], slots[i + o["n"] - 1]
         s = o["s"]
         lignes.append(dict(date=a["date"], jour=a["jour"], semaine=a["semaine"], debut=a["debut"], fin=b["fin"],
@@ -240,12 +261,13 @@ def main(src, dst, tmax=120, deja=()):
                            type=s["type"], enseignants=s["enseignants"], type_salle=s["type_salle"], idx=i, n=o["n"],
                            eleves=";".join(sorted(o["elements"]))))
     lignes.sort(key=lambda l: (l["idx"], l["groupe"]))
-    ecrire(dst, lignes, slots, G, classe)
+    ecrire(dst, lignes, slots, G, classe, retires)
     print(len(lignes), "occurrences placées sur", N, "créneaux ;", nb_sem, "semaines")
+    if retires: print(len(retires), "CM non suivis par un groupe dédié (onglet CM_non_suivis)")
     return 0
 
 COUL = {"CM": "DDEBF7", "ED": "E2EFDA", "TP": "FCE4D6", "EXAMEN": "F8CBAD"}
-def ecrire(dst, lignes, slots, G, classes):
+def ecrire(dst, lignes, slots, G, classes, retires=()):
     wb = Workbook(); ws = wb.active; ws.title = "Liste"
     cols = ["date", "jour", "semaine", "debut", "fin", "creneaux", "groupe", "seance", "ue", "module", "libelle", "type", "enseignants", "type_salle", "eleves"]
     ws.append(cols)
@@ -285,6 +307,11 @@ def ecrire(dst, lignes, slots, G, classes):
                 r += len(ordre) + 2
             ws.column_dimensions["A"].width = 11
             for k in range(2, 8): ws.column_dimensions[chr(64 + k)].width = 30
+    if retires:
+        ws = wb.create_sheet("CM_non_suivis", 1); ws.append(["groupe", "seance", "module", "libelle"])
+        for c in ws[1]: c.font = Font(bold=True)
+        for r in retires: ws.append([r["groupe"], r["seance"], r["module"], r["libelle"]])
+        ws.column_dimensions["B"].width = 26; ws.column_dimensions["C"].width = 40
     wb.save(dst)
 
 if __name__ == "__main__":
