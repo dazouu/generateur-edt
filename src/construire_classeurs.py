@@ -116,11 +116,12 @@ PARAMS_COMMUNS = [
 ]
 REGLES = [
     ("MAX_CRENEAUX_SEMAINE_GROUPE", 22, "", "Plafond strict de créneaux de 1h20 par semaine pour un élève"),
-    ("MAX_CRENEAUX_JOUR_GROUPE", 5, 10, "Au-delà, pénalité par créneau en trop (à valider)"),
-    ("ETALEMENT_MODULE", "", 5, "Répartir les séances d'un module régulièrement sur le semestre"),
-    ("TROU_ISOLE", "", 3, "Pénaliser un créneau vide isolé dans la journée d'un groupe"),
-    ("EXAMENS_JOURS_CONSECUTIFS", "", 8, "Éviter deux examens du même groupe à moins d'un jour d'écart"),
-    ("REGROUPER_JOURS_ENSEIGNANT", "", 1, "Regrouper les cours d'un enseignant sur peu de jours"),
+    ("EQUILIBRE_SEMAINES", "", 2, "Poids : écart entre la charge d'une semaine et la charge idéale (au prorata des créneaux disponibles)"),
+    ("TROU_ISOLE", "", 3, "Poids : créneau vide entre deux cours d'une même journée (par sous-groupe d'élèves)"),
+    ("MAX_CRENEAUX_JOUR_GROUPE", 5, 10, "Valeur : créneaux par jour souhaités au plus ; poids : pénalité par créneau en trop"),
+    ("ETALEMENT_MODULE", "", 5, "Non utilisé pour l'instant"),
+    ("EXAMENS_JOURS_CONSECUTIFS", "", 8, "Non utilisé pour l'instant"),
+    ("REGROUPER_JOURS_ENSEIGNANT", "", 1, "Non utilisé pour l'instant"),
 ]
 modele = {"Parametres": [dict(parametre=p, valeur=v, description=d) for p, v, d in PARAMS_COMMUNS]
                         + [dict(parametre="semestre_calcule", valeur="", description="S1 ou S2"),

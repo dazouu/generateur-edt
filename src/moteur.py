@@ -1,11 +1,18 @@
 """Moteur de génération d'emploi du temps (OR-Tools CP-SAT).
 Lit un classeur au format du modèle (donnees_XXX.xlsx) et écrit edt_XXX.xlsx.
-Usage : python moteur.py <donnees.xlsx> <sortie.xlsx> [secondes_max] [--deja donnees_X.xlsx:edt_X.xlsx ...]
+Usage : python moteur.py <donnees.xlsx> <sortie.xlsx> [secondes_max] [--deja donnees_X.xlsx:edt_X.xlsx ...] [--sans-optim-trous]
 --deja : emplois du temps déjà calculés (autre année) dont les enseignants et salles sont considérés occupés.
 
 Version 1 : contraintes dures (calendrier, grille, groupes, enseignants en mode TOUS,
 nombre de salles par type, antériorités AVANT / PAS_MEME_JOUR / NON_CONSECUTIF,
-créneaux autorisés, fenêtres de semaines) + étalement léger des modules."""
+créneaux autorisés, fenêtres de semaines).
+
+Optimisation en deux phases (poids dans l'onglet Regles_souples) :
+1. semaines : charge de chaque sous-groupe d'élèves au plus près de la charge idéale
+   (au prorata des créneaux disponibles), poids EQUILIBRE_SEMAINES ;
+2. jours : semaines figées, les cours sont rangés pour supprimer les trous (poids TROU_ISOLE)
+   et éviter les journées trop chargées (MAX_CRENEAUX_JOUR_GROUPE).
+--sans-optim-trous : saute la phase 2 (plus rapide)."""
 import sys
 from collections import defaultdict
 from datetime import datetime, date
@@ -25,7 +32,7 @@ def lire(path):
 
 def liste(v): return [x for x in str(v or "").split(";") if x]
 
-def main(src, dst, tmax=120, deja=()):
+def main(src, dst, tmax=120, deja=(), trous=True):
     D = lire(src)
     P = {p["parametre"]: p["valeur"] for p in D["Parametres"]}
     sem = P["semestre_calcule"]
@@ -205,34 +212,48 @@ def main(src, dst, tmax=120, deja=()):
         for o in os_:
             sl = m.NewIntVar(0, 1, ""); m.AddElement(o["start"], [0 if s_["creneau"] == "A1" else 1 for s_ in slots], sl)
             m.Add(sl == cr)
-    # ---------- étalement : pénalité sur le nombre de créneaux par élément et par semaine au-delà de la moyenne
+    # ---------- équilibre des semaines
     nb_sem = slots[-1]["semaine"]
-    regles = {r["regle"]: r["valeur"] for r in D.get("Regles_souples", [])}
-    max_sem = int(regles.get("MAX_CRENEAUX_SEMAINE_GROUPE") or 22)
+    regles = {r["regle"]: r for r in D.get("Regles_souples", [])}
+    def regle(nom, defaut, champ="valeur"):
+        v = regles.get(nom, {}).get(champ)
+        return defaut if v in (None, "") else float(v)
+    max_sem = int(regle("MAX_CRENEAUX_SEMAINE_GROUPE", 22))
+    p_sem = int(regle("EQUILIBRE_SEMAINES", 2, "poids"))
     pen = []
     sem_de = [sl["semaine"] for sl in slots]
-    elements = sorted({e for o in occ for e in o["elements"]})
     for o in occ:
         o["sem"] = m.NewIntVar(1, nb_sem, ""); m.AddElement(o["start"], sem_de, o["sem"])
-    # un élément par groupe ED suffit à guider (le premier de chaque ED)
-    ech = sorted({sorted(liste(g["elements"]))[0] for g in G.values() if g["type"] == "ED" and g["classe"] in classe and g["elements"]})
-    for e in ech:
-        os_ = [o for o in occ if e in o["elements"]]
-        # semaines où l'élément peut avoir cours (hors vacances et périodes en entreprise)
+        xs = [m.NewBoolVar("") for _ in range(nb_sem)]
+        m.AddMapDomain(o["sem"], xs, 1)
+        if o["p"] is not None:  # CM facultatif : ne compte que s'il est suivi
+            ys = []
+            for x in xs:
+                y = m.NewBoolVar(""); m.AddBoolAnd([x, o["p"]]).OnlyEnforceIf(y); m.AddBoolOr([x.Not(), o["p"].Not()]).OnlyEnforceIf(y.Not()); ys.append(y)
+            xs = ys
+        o["xs"] = xs
+    # élèves réels : les sous-groupes des ED (chaque élément = un petit groupe d'élèves au même emploi du temps)
+    eleves = sorted({e for g in G.values() if g["type"] == "ED" and g["classe"] in classe for e in liste(g["elements"])})
+    par_el = defaultdict(list)
+    for o in occ:
+        for e in o["elements"]: par_el[e].append(o)
+    for e in eleves:
+        os_ = par_el[e]
+        if not os_: continue
         abs_e = [(a, b) for el, a, b in absences if e in el]
-        sem_ok = {sl["semaine"] for sl in slots if not any(a <= sl["date"] <= b for a, b in abs_e)}
-        total = sum(o["n"] for o in os_)
-        cible = -(-total // len(sem_ok)) + 1
-        cap_e = min(max_sem, cible + 2)
+        dispo = defaultdict(int)  # créneaux où l'élève peut avoir cours, par semaine
+        for sl in slots:
+            if not any(a <= sl["date"] <= b for a, b in abs_e): dispo[sl["semaine"]] += 1
+        total = sum(o["n"] for o in os_ if o["p"] is None)
+        tot_dispo = sum(dispo.values())
+        cap_e = min(max_sem, -(-total // len(dispo)) + 3)
         for w in range(1, nb_sem + 1):
-            b = []
-            for o in os_:
-                x = m.NewBoolVar(""); m.Add(o["sem"] == w).OnlyEnforceIf(x); m.Add(o["sem"] != w).OnlyEnforceIf(x.Not())
-                if o["p"] is not None:
-                    y = m.NewBoolVar(""); m.AddBoolAnd([x, o["p"]]).OnlyEnforceIf(y); m.AddBoolOr([x.Not(), o["p"].Not()]).OnlyEnforceIf(y.Not()); x = y
-                b.append(o["n"] * x)
-            m.Add(sum(b) <= cap_e)  # plafond dur : charge moyenne + 3, sans dépasser MAX_CRENEAUX_SEMAINE_GROUPE
-            sur = m.NewIntVar(0, 40, ""); m.Add(sur >= sum(b) - cible); pen.append(sur)
+            charge = sum(o["n"] * o["xs"][w - 1] for o in os_)
+            if not dispo[w]: continue
+            m.Add(charge <= cap_e)  # plafond dur : charge moyenne + 3, sans dépasser MAX_CRENEAUX_SEMAINE_GROUPE
+            cible = round(total * dispo[w] / tot_dispo)  # charge idéale, au prorata des créneaux disponibles
+            ec = m.NewIntVar(0, 40, ""); m.Add(ec >= charge - cible); m.Add(ec >= cible - charge)
+            pen.append(p_sem * ec)
     # créneaux préférés (souples) : « PREF:MAR_A2 » = pénalité si la séance est placée ailleurs
     for o in occ:
         ca = str(o["s"]["creneaux_autorises"] or "")
@@ -243,10 +264,64 @@ def main(src, dst, tmax=120, deja=()):
             pen.append(50 * hors)
     for o in occ:
         if o["p"] is not None: pen.append(30 * (1 - o["p"]))
+    # phase 0 : trouver vite un emploi du temps valable (sans objectif), qui sert de point de départ
+    sv0 = cp_model.CpSolver(); sv0.parameters.max_time_in_seconds = tmax; sv0.parameters.num_workers = 4
+    st0 = sv0.Solve(m)
+    print("Phase 0 (solution valable) :", sv0.StatusName(st0), f"en {sv0.WallTime():.0f} s")
+    if st0 not in (cp_model.OPTIMAL, cp_model.FEASIBLE): return 1
+    for o in occ:
+        m.AddHint(o["start"], sv0.Value(o["start"]))
+        if o["p"] is not None: m.AddHint(o["p"], sv0.Value(o["p"]))
     m.Minimize(sum(pen))
-    sv = cp_model.CpSolver(); sv.parameters.max_time_in_seconds = tmax; sv.parameters.num_workers = 4
+    t1 = tmax
+    sv = cp_model.CpSolver(); sv.parameters.max_time_in_seconds = t1; sv.parameters.num_workers = 4; sv.parameters.log_search_progress = bool(__import__('os').environ.get('EDT_LOG'))
     st = sv.Solve(m)
-    print("Statut :", sv.StatusName(st), "| pénalité étalement :", sv.ObjectiveValue() if st in (cp_model.OPTIMAL, cp_model.FEASIBLE) else "-")
+    print("Phase 1 (semaines) :", sv.StatusName(st), "| pénalité :", sv.ObjectiveValue() if st in (cp_model.OPTIMAL, cp_model.FEASIBLE) else "-")
+    if st in (cp_model.OPTIMAL, cp_model.FEASIBLE) and trous:
+        # ---------- phase 2 : semaines figées, on range les cours dans les jours pour supprimer les trous
+        p_trou = int(regle("TROU_ISOLE", 3, "poids"))
+        max_jour = int(regle("MAX_CRENEAUX_JOUR_GROUPE", 5)); p_jour = int(regle("MAX_CRENEAUX_JOUR_GROUPE", 10, "poids"))
+        couvre = defaultdict(list)  # (élément, créneau) -> booléens « la séance occupe ce créneau »
+        m.ClearHints()
+        for o in occ:
+            m.AddHint(o["start"], sv.Value(o["start"]))
+            if o["p"] is not None: m.AddHint(o["p"], sv.Value(o["p"]))
+        for o in occ:
+            w = sv.Value(o["sem"]); m.Add(o["sem"] == w)
+            dom = [i for i in departs(o) if sem_de[i] == w]
+            m.AddLinearExpressionInDomain(o["start"], cp_model.Domain.FromValues(dom))
+            bs = [m.NewBoolVar("") for _ in dom]
+            m.Add(sum(bs) == (o["p"] if o["p"] is not None else 1))
+            for i, b_ in zip(dom, bs):
+                m.Add(o["start"] == i).OnlyEnforceIf(b_)
+                for k in range(o["n"]):
+                    for e in o["elements"]: couvre[(e, i + k)].append(b_)
+        par_jour = defaultdict(list)
+        for i, sl in enumerate(slots): par_jour[sl["jour_idx"]].append(i)
+        for e in eleves:
+            cl = e.split(".")[0]
+            for k, idxs in par_jour.items():
+                seq = [i for i in idxs if (slots[i]["jour"], slots[i]["creneau"]) not in blocage[cl]]  # LV2 bloquée : neutre
+                y = [sum(couvre[(e, i)]) if couvre[(e, i)] else 0 for i in seq]
+                if not any(couvre[(e, i)] for i in seq): continue
+                L, R = [], [None] * len(seq)
+                for j, yj in enumerate(y):
+                    l_ = m.NewBoolVar(""); m.Add(l_ >= yj)
+                    if L: m.Add(l_ >= L[-1])
+                    L.append(l_)
+                for j in range(len(seq) - 1, -1, -1):
+                    r_ = m.NewBoolVar(""); m.Add(r_ >= y[j])
+                    if j + 1 < len(seq): m.Add(r_ >= R[j + 1])
+                    R[j] = r_
+                for j in range(1, len(seq) - 1):
+                    t_ = m.NewBoolVar(""); m.Add(t_ >= L[j - 1] + R[j + 1] - 1 - y[j]); pen.append(p_trou * t_)
+                if len(seq) > max_jour:
+                    tr = m.NewIntVar(0, len(seq), ""); m.Add(tr >= sum(y) - max_jour); pen.append(p_jour * tr)
+        m.Minimize(sum(pen))
+        sv2 = cp_model.CpSolver(); sv2.parameters.max_time_in_seconds = tmax; sv2.parameters.num_workers = 4
+        st2 = sv2.Solve(m)
+        print("Phase 2 (trous) :", sv2.StatusName(st2), "| pénalité :", sv2.ObjectiveValue() if st2 in (cp_model.OPTIMAL, cp_model.FEASIBLE) else "-")
+        if st2 in (cp_model.OPTIMAL, cp_model.FEASIBLE): sv, st = sv2, st2
     if st not in (cp_model.OPTIMAL, cp_model.FEASIBLE): return 1
     # ---------- export
     lignes, retires = [], []
@@ -317,5 +392,7 @@ def ecrire(dst, lignes, slots, G, classes, retires=()):
 if __name__ == "__main__":
     a = sys.argv[1:]
     deja = [tuple(a[i + 1].split(":")) for i, x in enumerate(a) if x == "--deja"]
+    trous = "--sans-optim-trous" not in a
+    a = [x for x in a if x != "--sans-optim-trous"]
     pos = [x for i, x in enumerate(a) if x != "--deja" and (i == 0 or a[i - 1] != "--deja")]
-    sys.exit(main(pos[0], pos[1], float(pos[2]) if len(pos) > 2 else 120, deja))
+    sys.exit(main(pos[0], pos[1], float(pos[2]) if len(pos) > 2 else 120, deja, trous))

@@ -8,7 +8,7 @@ import streamlit as st
 from openpyxl import load_workbook
 
 sys.path.insert(0, str(Path(__file__).parent))
-import moteur, verifier
+import moteur, verifier, mesures
 
 st.set_page_config(page_title="Générateur d'emploi du temps", layout="wide")
 st.title("Générateur d'emploi du temps")
@@ -71,7 +71,17 @@ with st.form("parametres"):
         regles = feuille(travail, "Regles_souples")
         cap_def = int(regles.set_index("regle").get("valeur", pd.Series()).get("MAX_CRENEAUX_SEMAINE_GROUPE", 22) or 22) if len(regles) else 22
         cap = st.slider("Plafond de créneaux de 1h20 par semaine pour un élève", 12, 28, cap_def)
-        duree = st.slider("Temps de calcul maximum (minutes)", 1, 20, 8)
+        duree = st.slider("Temps d'optimisation par étape (minutes)", 1, 15, 5,
+                          help="Le calcul se fait en 3 étapes : trouver un emploi du temps valable, équilibrer les semaines, supprimer les trous. Ce temps s'applique aux deux dernières.")
+        optim_trous = st.checkbox("Supprimer les trous dans les journées (étape 3)", value=True)
+        rg = regles.set_index("regle") if len(regles) else pd.DataFrame(columns=["valeur", "poids"])
+        def poids(nom, d):
+            try: return int(float(rg.loc[nom, "poids"]))
+            except Exception: return d
+        c1, c2, c3 = st.columns(3)
+        p_sem = c1.number_input("Poids équilibre des semaines", 0, 50, poids("EQUILIBRE_SEMAINES", 2))
+        p_trou = c2.number_input("Poids d'un trou", 0, 50, poids("TROU_ISOLE", 3))
+        p_jour = c3.number_input("Poids d'un créneau au-delà de 5 par jour", 0, 50, poids("MAX_CRENEAUX_JOUR_GROUPE", 10))
     with b:
         st.markdown("**Périodes en entreprise des alternants**")
         per = feuille(travail, "Periodes_alternants")
@@ -103,6 +113,9 @@ if lancer:
             regles.loc[regles["regle"] == "MAX_CRENEAUX_SEMAINE_GROUPE", "valeur"] = cap
         else:
             regles.loc[len(regles)] = ["MAX_CRENEAUX_SEMAINE_GROUPE", cap, "", "Plafond strict par semaine"]
+        for nom, v in (("EQUILIBRE_SEMAINES", p_sem), ("TROU_ISOLE", p_trou), ("MAX_CRENEAUX_JOUR_GROUPE", p_jour)):
+            if nom in set(regles["regle"]): regles.loc[regles["regle"] == nom, "poids"] = v
+            else: regles.loc[len(regles)] = [nom, 5 if nom == "MAX_CRENEAUX_JOUR_GROUPE" else "", v, ""]
         ecrire_feuille(travail, "Regles_souples", regles)
     ecrire_feuille(travail, "Periodes_alternants", per.dropna(how="all"))
     ecrire_feuille(travail, "Disponibilites", dispo.dropna(how="all"))
@@ -112,15 +125,17 @@ if lancer:
         pd_.write_bytes(deja_d.getvalue()); pe_.write_bytes(deja_e.getvalue()); deja = [(str(pd_), str(pe_))]
     sortie = TMP / f"edt_{Path(src).stem.replace('donnees_', '')}.xlsx"
     journal = io.StringIO()
-    with st.spinner(f"Calcul en cours (jusqu'à {duree} min)…"), contextlib.redirect_stdout(journal):
+    with st.spinner(f"Calcul en cours (jusqu'à environ {2 * duree + 3} min)…"), contextlib.redirect_stdout(journal):
         try:
-            code = moteur.main(str(travail), str(sortie), duree * 60, deja)
+            code = moteur.main(str(travail), str(sortie), duree * 60, deja, optim_trous)
         except SystemExit as e:
             code = str(e)
     if code == 0:
         verif = io.StringIO()
         with contextlib.redirect_stdout(verif):
             verifier.main(str(travail), str(sortie), deja)
+            print("\nQualité (moyenne par ED) :")
+            mesures.afficher(mesures.mesurer(str(travail), str(sortie)))
         st.session_state["resultat"] = dict(fichier=str(sortie), journal=journal.getvalue(), verif=verif.getvalue())
     else:
         st.session_state.pop("resultat", None)

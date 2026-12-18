@@ -24,11 +24,16 @@ Le navigateur s'ouvre sur http://localhost:8501. Sinon, ouvrir cette adresse à 
 2. **Paramètres :**
    - semestre ;
    - plafond de créneaux par semaine ;
-   - temps de calcul ;
+   - temps d'optimisation et poids des objectifs (équilibre des semaines, trous, journées trop chargées) ;
    - périodes en entreprise des alternants ;
    - indisponibilités et préférences des enseignants ;
    - pour la 2A, emploi du temps de la 1A déjà calculé, pour que les profs et les salles partagés ne soient jamais pris deux fois.
-3. **Générer :** le calcul prend de 1 à 8 minutes selon la taille. Une vérification indépendante s'affiche ensuite (conflits, antériorités, calendrier).
+3. **Générer :** le calcul se fait en trois étapes :
+   1. trouver un emploi du temps valable (1 à 2 minutes) ;
+   2. équilibrer la charge des semaines, au prorata des créneaux disponibles (vacances, fériés, périodes en entreprise) ;
+   3. semaines figées, ranger les cours dans les journées pour supprimer les trous.
+
+   Comptez de 10 à 15 minutes avec les réglages par défaut. Une vérification indépendante s'affiche ensuite (conflits, antériorités, calendrier), avec les indicateurs de qualité : trous par élève, écart entre semaines. En ligne de commande, `python src/mesures.py donnees.xlsx edt.xlsx` donne ces indicateurs.
 4. **Résultat :** grilles par semaine et par groupe ED ou par enseignant, liste complète, et téléchargement Excel.
 
 ## Ordre conseillé pour une année complète
