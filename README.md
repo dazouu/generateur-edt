@@ -21,4 +21,4 @@ Le mode d'emploi complet est dans [LISEZMOI.md](LISEZMOI.md).
 
 ## Versions
 
-Chaque nouvelle version du logiciel est enregistrée ici. La liste des changements est dans l'historique des commits et dans les étiquettes (onglet **Tags**).
+Chaque nouvelle version du logiciel est enregistrée ici. Chaque commit « Version x.y » correspond à une version ; la liste des changements est dans l'historique des commits.
